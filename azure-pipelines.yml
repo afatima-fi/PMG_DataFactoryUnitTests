@@ -1,0 +1,179 @@
+﻿trigger:
+  - main            
+
+pool:
+  vmImage: 'windows-latest'
+
+variables:
+  buildConfiguration: 'Release'
+  coverageReportsPath: '$(Build.SourcesDirectory)/CodeCoverageReports'
+
+steps:
+- checkout: self
+  displayName: 'Checkout source code'
+
+- task: PowerShell@2
+  displayName: 'Display directory structure (before build)'
+  inputs:
+    targetType: 'inline'
+    script: |
+      Write-Host "Build.SourcesDirectory: $(Build.SourcesDirectory)"
+      Write-Host "Agent.TempDirectory: $(Agent.TempDirectory)"
+      Write-Host "Build.ArtifactStagingDirectory: $(Build.ArtifactStagingDirectory)"
+      Write-Host ""
+      Write-Host "Source Directory Contents:"
+      Get-ChildItem "$(Build.SourcesDirectory)" -Recurse -Depth 2 | Select-Object FullName
+
+- task: DotNetCoreCLI@2
+  displayName: 'Restore NuGet packages'
+  inputs:
+    command: 'restore'
+    projects: '**/*.csproj'
+
+- task: DotNetCoreCLI@2
+  displayName: 'Build solution'
+  inputs:
+    command: 'build'
+    projects: '**/*.csproj'
+    arguments: '--configuration $(buildConfiguration) --no-restore'
+
+- task: DotNetCoreCLI@2
+  displayName: 'Run tests with coverage'
+  inputs:
+    command: 'test'
+    projects: '**/*Tests.csproj'
+    arguments: '--configuration $(buildConfiguration) --no-build --collect:"XPlat Code Coverage" --settings:.runsettings --results-directory:$(Agent.TempDirectory)/TestResults --logger:"console;verbosity=detailed"'
+    publishTestResults: true
+
+- task: PowerShell@2
+  displayName: 'Display coverage files location'
+  condition: always()
+  inputs:
+    targetType: 'inline'
+    script: |
+      Write-Host "##[section]Coverage Files Location"
+      Write-Host ""
+      
+      Write-Host "ADF Coverage Reports:"
+      if (Test-Path "$(coverageReportsPath)") {
+          Get-ChildItem "$(coverageReportsPath)" | ForEach-Object {
+              Write-Host "  $($_.FullName)"
+          }
+      } else {
+          Write-Host "  Directory not found: $(coverageReportsPath)"
+      }
+      
+      Write-Host ""
+      Write-Host ".NET Coverage Reports:"
+      if (Test-Path "$(Agent.TempDirectory)/TestResults") {
+          Get-ChildItem "$(Agent.TempDirectory)/TestResults" -Recurse -Filter "*.cobertura.xml" | ForEach-Object {
+              Write-Host "  $($_.FullName)"
+          }
+      }
+
+- task: PublishCodeCoverageResults@1
+  displayName: 'Publish .NET code coverage'
+  condition: succeededOrFailed()
+  inputs:
+    codeCoverageTool: 'Cobertura'
+    summaryFileLocation: '$(Agent.TempDirectory)/TestResults/**/coverage.cobertura.xml'
+    reportDirectory: '$(Agent.TempDirectory)/TestResults'
+    failIfCoverageEmpty: false
+
+- task: PublishBuildArtifacts@1
+  displayName: 'Publish ADF coverage reports as artifact'
+  condition: succeededOrFailed()
+  inputs:
+    PathtoPublish: '$(coverageReportsPath)'
+    ArtifactName: 'adf-coverage-reports'
+    publishLocation: 'Container'
+
+- task: PowerShell@2
+  displayName: 'ADF Coverage Summary & Quality Gate'
+  condition: succeededOrFailed()
+  inputs:
+    targetType: 'inline'
+    script: |
+      $jsonPath = "$(coverageReportsPath)/adf-coverage-report.json"
+      
+      if (Test-Path $jsonPath) {
+          $coverage = Get-Content $jsonPath | ConvertFrom-Json
+          
+          Write-Host "##[section]═══════════════════════════════════════════"
+          Write-Host "##[section]     ADF PIPELINE COVERAGE REPORT"
+          Write-Host "##[section]═══════════════════════════════════════════"
+          Write-Host ""
+          Write-Host "📊 OVERALL METRICS:"
+          Write-Host "   Total Pipelines Tested: $($coverage.TotalPipelines)"
+          Write-Host "   Activity Coverage: $($coverage.OverallActivityCoverage.ToString('F2'))%"
+          Write-Host "   Branch Coverage: $($coverage.OverallBranchCoverage.ToString('F2'))%"
+          Write-Host "   Parameter Coverage: $($coverage.OverallParameterCoverage.ToString('F2'))%"
+          Write-Host ""
+          
+          foreach ($pipeline in $coverage.PipelineReports) {
+              Write-Host "📋 Pipeline: $($pipeline.PipelineName)"
+              Write-Host "   └─ Executions: $($pipeline.ExecutionCount)"
+              Write-Host "   └─ Activities: $($pipeline.ActivitiesCovered)/$($pipeline.TotalActivities) ($($pipeline.ActivityCoveragePercentage.ToString('F2'))%)"
+              Write-Host "   └─ Branches: $($pipeline.BranchesCovered)/$($pipeline.TotalBranches) ($($pipeline.BranchCoveragePercentage.ToString('F2'))%)"
+              Write-Host "   └─ Parameters: $($pipeline.ParametersUsed)/$($pipeline.TotalParameters) ($($pipeline.ParameterCoveragePercentage.ToString('F2'))%)"
+              Write-Host ""
+          }
+          
+          Write-Host "##[section]═══════════════════════════════════════════"
+          Write-Host ""
+          
+          # Quality Gate
+          $thresholds = @{
+              Activity = 80.0
+              Branch = 70.0
+              Parameter = 90.0
+          }
+          
+          $failed = $false
+          
+          if ($coverage.OverallActivityCoverage -lt $thresholds.Activity) {
+              Write-Host "##vso[task.logissue type=error]❌ Activity coverage ($($coverage.OverallActivityCoverage.ToString('F2'))%) below threshold ($($thresholds.Activity)%)"
+              $failed = $true
+          }
+          
+          if ($coverage.OverallBranchCoverage -lt $thresholds.Branch) {
+              Write-Host "##vso[task.logissue type=warning]⚠️ Branch coverage ($($coverage.OverallBranchCoverage.ToString('F2'))%) below threshold ($($thresholds.Branch)%)"
+          }
+          
+          if ($coverage.OverallParameterCoverage -lt $thresholds.Parameter) {
+              Write-Host "##vso[task.logissue type=warning]⚠️ Parameter coverage ($($coverage.OverallParameterCoverage.ToString('F2'))%) below threshold ($($thresholds.Parameter)%)"
+          }
+          
+          if ($failed) {
+              Write-Host "##vso[task.complete result=Failed;]Coverage quality gate failed"
+              exit 1
+          } else {
+              Write-Host "##[section]✅ All coverage thresholds met!"
+          }
+      } else {
+          Write-Host "##vso[task.logissue type=warning]⚠️ ADF coverage report not found"
+      }
+    pwsh: true
+
+- task: PowerShell@2
+  displayName: 'Email coverage report'
+  condition: always()
+  inputs:
+    targetType: 'inline'
+    script: |
+      # This would require additional configuration
+      # Example: Use Send-MailMessage or Azure DevOps extensions
+      Write-Host "Coverage report ready for distribution"
+
+# Add this step to create a direct download link
+- task: PowerShell@2
+  displayName: 'Create coverage report download link'
+  inputs:
+    targetType: 'inline'
+    script: |
+      $htmlPath = "$(Build.SourcesDirectory)/CodeCoverageReports/adf-coverage-report.html"
+      if (Test-Path $htmlPath) {
+          Write-Host "##[section]ADF Coverage HTML Report"
+          Write-Host "Download the HTML report from the 'adf-coverage-html-reports' artifact"
+          Write-Host "Or view it in the build artifacts after the pipeline completes"
+      }
