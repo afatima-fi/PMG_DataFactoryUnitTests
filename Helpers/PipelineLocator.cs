@@ -8,7 +8,6 @@ namespace UnitTestsUsingAZDFTestFrameWrk.Helpers
         {
             const string folderName = "\\pipeline";
             const string dataflowFolder = "\\dataflow";
-
             // First, check in the current directory and its parents
             var currentDirectory = new DirectoryInfo(AppContext.BaseDirectory);
             
